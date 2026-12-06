@@ -23,7 +23,7 @@ function App() {
         </div>
         <button
           type="button"
-          className="counter"
+          className="counter transition-transform duration-150 hover:scale-105 active:scale-95"
           onClick={() => setCount((count) => count + 1)}
         >
           Count is {count}
