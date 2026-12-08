@@ -22,6 +22,7 @@ import {
   useTradeBook,
   type CreditCustomer,
 } from '@/context/TradeBookContext'
+import { isValidPhone } from '@/lib/mappers'
 
 export function CustomerCreditPage() {
   const {
@@ -71,6 +72,10 @@ export function CustomerCreditPage() {
     e.preventDefault()
     if (!custName.trim() || !custPhone.trim()) {
       toast.error('Enter customer name and phone number')
+      return
+    }
+    if (!isValidPhone(custPhone)) {
+      toast.error('Enter a valid phone number, e.g. 024 512 8890')
       return
     }
     const bal = Number.parseFloat(custBalance)
@@ -244,7 +249,7 @@ export function CustomerCreditPage() {
                 type="submit"
                 className="rounded-full bg-[#00543b] text-white hover:bg-[#004530]"
               >
-                Save Payment (Offline)
+                Save Payment
               </Button>
             </DialogFooter>
           </form>

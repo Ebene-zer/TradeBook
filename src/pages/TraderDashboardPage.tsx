@@ -25,6 +25,7 @@ export function TraderDashboardPage() {
     lowStockProducts,
     transactions,
     remindAllCustomers,
+    pendingCount,
   } = useTradeBook()
 
   const recentTransactions = transactions.slice(0, 3)
@@ -67,7 +68,9 @@ export function TraderDashboardPage() {
               {formatCedis(todayTotalSales)}
             </p>
             <p className="text-[14px] leading-[20px] tracking-[0.1px] text-[#98edc6]">
-              Wed, 25 Nov · Saved on device
+              {new Date().toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })}
+              {' · '}
+              {pendingCount > 0 ? 'Saved on device' : 'Synced'}
             </p>
           </div>
 

@@ -4,9 +4,28 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react'
+import { toast } from 'sonner'
+import { ApiError, api, getToken, newId, setToken } from '@/lib/api'
+import { flushOutbox, outbox, type OutboxOp } from '@/lib/outbox'
+import {
+  displayPhone,
+  mapActivity,
+  mapCustomer,
+  mapProduct,
+  mapSuggestion,
+  type ServerActivity,
+  type ServerBusiness,
+  type ServerCustomer,
+  type ServerProduct,
+  type ServerSuggestion,
+  type ServerUser,
+} from '@/lib/mappers'
+
+// ───────────────────────── Types used by the pages ─────────────────────────
 
 export type ProductCategory = 'Grains & Oil' | 'Beverages' | 'Pantry' | 'Other'
 
@@ -15,6 +34,7 @@ export interface ShopProfile {
   ownerName: string
   marketTown: string
   phone: string
+  /** Never stored; kept for form compatibility. */
   pin: string
 }
 
@@ -54,15 +74,30 @@ export interface SaleTransaction {
   id: string
   customerName: string
   summary: string
+  /** Sale total, or repayment amount. */
   amount: number
+  /** Cash received (sales: amount paid now; repayments: the amount). */
+  paid: number
+  /** Amount added to credit (sales only). */
+  credit: number
   isPositiveInflow?: boolean
   kind: TransactionKind
+  /** ISO timestamp. */
+  date: string
   time: string
   synced: boolean
   period: 'today' | 'week' | 'month'
 }
 
 export type DateRange = 'Today' | 'This Week' | 'This Month'
+
+export interface PeriodStats {
+  salesCount: number
+  cashReceived: number
+  creditGiven: number
+  totalSales: number
+  sales: SaleTransaction[]
+}
 
 export interface CartItemInput {
   productId: string
@@ -76,196 +111,98 @@ export interface CompleteSaleInput {
   paidNow: number
 }
 
-interface TradeBookState {
+interface CachedState {
+  businessId: string | null
   profile: ShopProfile
-  pendingCount: number
   products: Product[]
-  baselineProductCountOffset: number
-  suggestions: RestockSuggestion[]
   customers: CreditCustomer[]
-  baselineCustomerCountOffset: number
-  baselineCreditBalanceOffset: number
   transactions: SaleTransaction[]
-  todaySalesCountOffset: number
-  todayCashOffset: number
-  todayCreditOffset: number
+  suggestions: RestockSuggestion[]
+  /** Suggestions the trader dismissed, by product id → day (YYYY-MM-DD). */
+  dismissed: Record<string, string>
+  lastSyncedAt: string | null
 }
 
-const STORAGE_KEY = 'sikabook_tradebook_v1'
+const CACHE_KEY = 'sikabook_cache_v2'
 
-const INITIAL_STATE: TradeBookState = {
-  profile: {
-    shopName: 'Makola Mart',
-    ownerName: 'Akua',
-    marketTown: 'Makola Market, Accra',
-    phone: '024 810 3340',
-    pin: '4829',
-  },
-  pendingCount: 3,
-  // Ordered to match Inventory & Stock Figma rows first, while keeping Ideal Milk in catalog for Low Stock (3)
-  products: [
-    {
-      id: 'prod-frytol',
-      name: 'Frytol Oil (5L)',
-      price: 185,
-      qty: 2,
-      minQty: 5,
-      category: 'Grains & Oil',
-      unitLabel: 'bottles',
-    },
-    {
-      id: 'prod-rice',
-      name: 'Jasmine Rice (25kg)',
-      price: 160,
-      qty: 3,
-      minQty: 5,
-      category: 'Grains & Oil',
-      unitLabel: 'bags',
-    },
-    {
-      id: 'prod-milo',
-      name: 'Milo Tin (400g)',
-      price: 45,
-      qty: 18,
-      minQty: 5,
-      category: 'Beverages',
-      unitLabel: 'tins',
-    },
-    {
-      id: 'prod-gino',
-      name: 'Gino Tomato Paste (70g)',
-      price: 8,
-      qty: 64,
-      minQty: 10,
-      category: 'Pantry',
-      unitLabel: 'sachets',
-    },
-    {
-      id: 'prod-milk',
-      name: 'Ideal Milk (24x)',
-      price: 95,
-      qty: 4,
-      minQty: 6,
-      category: 'Beverages',
-      unitLabel: 'cartons',
-    },
-  ],
-  baselineProductCountOffset: 37, // 5 + 37 = 42 Products
-  suggestions: [
-    {
-      id: 'sug-1',
-      productId: 'prod-frytol',
-      productName: 'Frytol Cooking Oil (5L)',
-      stockInfo: '2 bottles left · Sells ~2/day',
-      suggestedQty: 10,
-      unit: 'bottles',
-      reason:
-        'Why: You sold 12 bottles in the last 7 days. Current stock may finish tomorrow.',
-      status: 'pending',
-    },
-    {
-      id: 'sug-2',
-      productId: 'prod-rice',
-      productName: 'Jasmine Rice (25kg)',
-      stockInfo: '3 bags left · Sells ~4/weekend',
-      suggestedQty: 8,
-      unit: 'bags',
-      reason:
-        'Why: Friday and Saturday rice demand is high. 8 bags covers a full week.',
-      status: 'pending',
-    },
-    {
-      id: 'sug-3',
-      productId: 'prod-milk',
-      productName: 'Ideal Milk (24x)',
-      stockInfo: '4 cartons left · Sells ~1.5/day',
-      suggestedQty: 6,
-      unit: 'cartons',
-      reason:
-        'Why: Steady daily sales. Adding 6 cartons keeps a 5-day buffer.',
-      status: 'pending',
-    },
-  ],
-  customers: [
-    {
-      id: 'cust-abena',
-      name: 'Abena Mensah',
-      phone: '024 512 8890',
-      note: '2 credits',
-      balance: 320,
-      smsSent: false,
-    },
-    {
-      id: 'cust-kofi',
-      name: 'Kofi Asante',
-      phone: '055 201 4471',
-      note: 'Partial paid',
-      balance: 260,
-      smsSent: true,
-    },
-    {
-      id: 'cust-kwame',
-      name: 'Kwame Boateng',
-      phone: '020 884 1192',
-      note: 'Paid GH₵ 150',
-      balance: 80,
-      smsSent: false,
-    },
-  ],
-  baselineCustomerCountOffset: 3, // 3 + 3 = 6 customers owing
-  baselineCreditBalanceOffset: 760, // 320 + 260 + 80 + 760 = 1420.00
-  transactions: [
-    {
-      id: 'tx-1',
-      customerName: 'Abena Mensah',
-      summary: '2x Rice · Credit',
-      amount: 320,
-      kind: 'credit',
-      time: '09:14 AM',
-      synced: false,
-      period: 'today',
-    },
-    {
-      id: 'tx-2',
-      customerName: 'Kwame Boateng',
-      summary: 'Repayment · Bal GH₵ 80',
-      amount: 150,
-      isPositiveInflow: true,
-      kind: 'repayment',
-      time: '08:45 AM',
-      synced: true,
-      period: 'today',
-    },
-    {
-      id: 'tx-3',
-      customerName: 'Walk-in Sale',
-      summary: '3x Milo, 2x Sugar · Cash',
-      amount: 215,
-      kind: 'paid',
-      time: '08:12 AM',
-      synced: true,
-      period: 'today',
-    },
-    {
-      id: 'tx-4',
-      customerName: 'Kofi Asante',
-      summary: '1x Frytol Oil 5L',
-      amount: 185,
-      kind: 'partial',
-      time: '07:50 AM',
-      synced: true,
-      period: 'today',
-    },
-  ],
-  // 3 sales in today's initial list (tx-1, tx-3, tx-4) + 15 baseline = 18 sales
-  todaySalesCountOffset: 15,
-  // Cash: 215 + 1620 = 1835; Credit: 320 + 325 = 645 (Total = 2480)
-  todayCashOffset: 1620,
-  todayCreditOffset: 325,
+const EMPTY_STATE: CachedState = {
+  businessId: null,
+  profile: { shopName: '', ownerName: '', marketTown: '', phone: '', pin: '' },
+  products: [],
+  customers: [],
+  transactions: [],
+  suggestions: [],
+  dismissed: {},
+  lastSyncedAt: null,
 }
 
-interface TradeBookContextValue extends TradeBookState {
+function loadCache(): CachedState {
+  try {
+    const raw = localStorage.getItem(CACHE_KEY)
+    return raw ? { ...EMPTY_STATE, ...(JSON.parse(raw) as CachedState) } : EMPTY_STATE
+  } catch {
+    return EMPTY_STATE
+  }
+}
+
+// ───────────────────────── Helpers ─────────────────────────
+
+export function formatCedis(value: number, decimals = 2): string {
+  return `GH₵ ${value.toLocaleString('en-US', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  })}`
+}
+
+function formatTime(date: Date): string {
+  return date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
+}
+
+function startOf(range: DateRange, now = new Date()): Date {
+  const d = new Date(now)
+  d.setHours(0, 0, 0, 0)
+  if (range === 'This Week') d.setDate(d.getDate() - ((d.getDay() + 6) % 7)) // Monday
+  if (range === 'This Month') d.setDate(1)
+  return d
+}
+
+function periodOf(iso: string): SaleTransaction['period'] {
+  const t = new Date(iso).getTime()
+  if (t >= startOf('Today').getTime()) return 'today'
+  if (t >= startOf('This Week').getTime()) return 'week'
+  return 'month'
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100
+
+const todayKey = () => new Date().toISOString().slice(0, 10)
+
+// ───────────────────────── Context ─────────────────────────
+
+interface TradeBookContextValue {
+  // auth
+  isAuthenticated: boolean
+  register: (input: {
+    phone: string
+    pin: string
+    shopName: string
+    marketTown?: string
+  }) => Promise<void>
+  signIn: (phone: string, pin: string) => Promise<void>
+  signOut: () => void
+
+  // data
+  profile: ShopProfile
+  products: Product[]
+  customers: CreditCustomer[]
+  transactions: SaleTransaction[]
+  suggestions: RestockSuggestion[]
+  pendingCount: number
+  failedCount: number
   isSyncing: boolean
+  lastSyncedAt: string | null
+
+  // derived
   totalProductCount: number
   lowStockProducts: Product[]
   activeSuggestions: RestockSuggestion[]
@@ -276,8 +213,11 @@ interface TradeBookContextValue extends TradeBookState {
   todayCashReceived: number
   todayCreditGiven: number
   todayTotalSales: number
+  periodStats: (range: DateRange) => PeriodStats
+
+  // actions: all work offline; changes sync when online
   updateShopProfile: (next: ShopProfile) => void
-  syncNow: () => void
+  syncNow: () => Promise<void>
   adjustProductStock: (productId: string, delta: number) => void
   addProduct: (input: {
     name: string
@@ -298,85 +238,237 @@ interface TradeBookContextValue extends TradeBookState {
 
 const TradeBookContext = createContext<TradeBookContextValue | null>(null)
 
-function loadState(): TradeBookState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) return INITIAL_STATE
-    const parsed = JSON.parse(raw) as Partial<TradeBookState>
-    return {
-      ...INITIAL_STATE,
-      ...parsed,
-    }
-  } catch {
-    return INITIAL_STATE
-  }
-}
-
-function formatCurrentTime(): string {
-  return new Date().toLocaleTimeString('en-US', {
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-  })
-}
-
-export function formatCedis(value: number, decimals = 2): string {
-  return `GH₵ ${value.toLocaleString('en-US', {
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
-  })}`
-}
-
 export function TradeBookProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<TradeBookState>(loadState)
+  const [state, setState] = useState<CachedState>(loadCache)
+  const [token, setTokenState] = useState<string | null>(getToken)
+  const [queue, setQueue] = useState<OutboxOp[]>(outbox.list)
+  const [failedCount, setFailedCount] = useState(() => outbox.failed().length)
   const [isSyncing, setIsSyncing] = useState(false)
-
+  const stateRef = useRef(state)
   useEffect(() => {
+    stateRef.current = state
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
+      localStorage.setItem(CACHE_KEY, JSON.stringify(state))
     } catch {
-      // Ignore storage quota errors in restricted environments
+      // ignore quota errors
     }
   }, [state])
 
-  const updateShopProfile = useCallback((next: ShopProfile) => {
-    setState((prev) => ({ ...prev, profile: next }))
+  /** Update state and the ref together so back-to-back actions see fresh data. */
+  const update = useCallback((fn: (prev: CachedState) => CachedState) => {
+    stateRef.current = fn(stateRef.current)
+    setState(stateRef.current)
   }, [])
 
-  const syncNow = useCallback(() => {
-    setIsSyncing(true)
-    setTimeout(() => {
-      setState((prev) => ({
+  const refreshQueue = useCallback(() => {
+    setQueue(outbox.list())
+    setFailedCount(outbox.failed().length)
+  }, [])
+
+  // Set once `sync` exists; lets enqueue trigger a sync without a dependency cycle.
+  const syncSoonRef = useRef<() => void>(() => {})
+  const syncTimer = useRef<number | undefined>(undefined)
+
+  const enqueue = useCallback(
+    (op: Omit<OutboxOp, 'createdAt' | 'attempts'>) => {
+      outbox.add(op)
+      refreshQueue()
+      // Send shortly after the change (batched if several happen together).
+      window.clearTimeout(syncTimer.current)
+      syncTimer.current = window.setTimeout(() => syncSoonRef.current(), 300)
+    },
+    [refreshQueue],
+  )
+
+  const signOut = useCallback(() => {
+    setToken(null)
+    setTokenState(null)
+  }, [])
+
+  /** Replace local data with the server's copy (only when nothing is waiting to sync). */
+  const pullFromServer = useCallback(async () => {
+    const from = new Date(Math.min(startOf('This Month').getTime(), startOf('This Week').getTime()))
+    const [me, business, products, customers, activity, suggestions] = await Promise.all([
+      api<ServerUser>('/auth/me'),
+      api<ServerBusiness>('/business'),
+      api<ServerProduct[]>('/products'),
+      api<ServerCustomer[]>('/customers'),
+      api<ServerActivity>(`/reports/activity?from=${encodeURIComponent(from.toISOString())}`),
+      api<ServerSuggestion[]>('/restock/suggestions'),
+    ])
+    if (outbox.list().length > 0) return // new local changes arrived meanwhile
+
+    update((prev) => {
+      const dismissed = Object.fromEntries(
+        Object.entries(prev.dismissed).filter(([, day]) => day === todayKey()),
+      )
+      return {
         ...prev,
-        pendingCount: 0,
-        transactions: prev.transactions.map((t) => ({ ...t, synced: true })),
+        businessId: business.id,
+        profile: {
+          shopName: business.name,
+          ownerName: me.name ?? '',
+          marketTown: business.location ?? '',
+          phone: displayPhone(me.phone),
+          pin: '',
+        },
+        products: products.map(mapProduct),
+        customers: customers.map(mapCustomer),
+        transactions: mapActivity(activity, formatTime, periodOf),
+        suggestions: suggestions.map((s) =>
+          mapSuggestion(s, dismissed[s.productId] ? 'dismissed' : 'pending'),
+        ),
+        dismissed,
+        lastSyncedAt: new Date().toISOString(),
+      }
+    })
+  }, [update])
+
+  /** Send queued changes in order, then refresh from the server. */
+  const sync = useCallback(
+    async (opts: { silent?: boolean } = {}) => {
+      if (!getToken()) return
+      setIsSyncing(true)
+      try {
+        const result = await flushOutbox()
+        refreshQueue()
+        if (result.unauthorized) {
+          toast.error('Your session has expired. Please sign in again.')
+          signOut()
+          return
+        }
+        for (const op of result.failed) {
+          toast.error(`Could not sync ${op.label}`, { description: op.lastError })
+        }
+        if (result.offline) {
+          if (!opts.silent) toast.info('You are offline. Changes are saved on this phone.')
+          return
+        }
+        if (outbox.list().length === 0) await pullFromServer()
+        if (!opts.silent) toast.success('All records synced')
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          signOut()
+        } else if (!opts.silent) {
+          toast.error('Sync failed. It will retry automatically.')
+        }
+      } finally {
+        setIsSyncing(false)
+      }
+    },
+    [pullFromServer, refreshQueue, signOut],
+  )
+
+  useEffect(() => {
+    syncSoonRef.current = () => void sync({ silent: true })
+  }, [sync])
+
+  // Sync on start, when the connection returns, and every minute (FR-044).
+  useEffect(() => {
+    if (!token) return
+    void sync({ silent: true })
+    const onOnline = () => void sync({ silent: true })
+    window.addEventListener('online', onOnline)
+    const timer = window.setInterval(() => void sync({ silent: true }), 60_000)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      window.clearInterval(timer)
+    }
+  }, [token, sync])
+
+  // ── auth ──
+
+  const startSession = useCallback(
+    (newToken: string, businessId: string | undefined) => {
+      // Signing in to a different shop: drop the previous shop's cached data and queue.
+      if (stateRef.current.businessId && stateRef.current.businessId !== businessId) {
+        outbox.clear()
+        refreshQueue()
+        update(() => EMPTY_STATE)
+      }
+      update((prev) => ({ ...prev, businessId: businessId ?? null }))
+      setToken(newToken)
+      setTokenState(newToken)
+    },
+    [refreshQueue, update],
+  )
+
+  const register = useCallback<TradeBookContextValue['register']>(
+    async (input) => {
+      const res = await api<{ token: string; user: ServerUser }>('/auth/register', {
+        method: 'POST',
+        body: input,
+        auth: false,
+      })
+      startSession(res.token, res.user.businesses?.[0]?.id)
+    },
+    [startSession],
+  )
+
+  const signIn = useCallback<TradeBookContextValue['signIn']>(
+    async (phone, pin) => {
+      const res = await api<{ token: string }>('/auth/login', {
+        method: 'POST',
+        body: { phone, pin },
+        auth: false,
+      })
+      setToken(res.token)
+      const me = await api<ServerUser>('/auth/me')
+      startSession(res.token, me.businesses?.[0]?.id)
+    },
+    [startSession],
+  )
+
+  // ── actions: update local state immediately, queue the server call ──
+
+  const updateShopProfile = useCallback(
+    (next: ShopProfile) => {
+      update((prev) => ({ ...prev, profile: { ...next, pin: '' } }))
+      enqueue({
+        id: newId(),
+        method: 'PATCH',
+        path: '/business',
+        body: { name: next.shopName, location: next.marketTown },
+        label: 'shop profile update',
+      })
+    },
+    [enqueue, update],
+  )
+
+  const adjustProductStock = useCallback(
+    (productId: string, delta: number) => {
+      const product = stateRef.current.products.find((p) => p.id === productId)
+      if (!product) return
+      const applied = Math.max(delta, -product.qty) // never below zero (FR-011)
+      if (applied === 0) return
+      update((prev) => ({
+        ...prev,
+        products: prev.products.map((p) =>
+          p.id === productId ? { ...p, qty: p.qty + applied } : p,
+        ),
       }))
-      setIsSyncing(false)
-    }, 650)
-  }, [])
+      const id = newId()
+      enqueue({
+        id,
+        method: 'POST',
+        path: `/products/${productId}/stock`,
+        body: {
+          id,
+          type: applied > 0 ? 'STOCK_IN' : 'STOCK_OUT',
+          quantity: Math.abs(applied),
+          movementDate: new Date().toISOString(),
+        },
+        label: `stock update for ${product.name}`,
+      })
+    },
+    [enqueue, update],
+  )
 
-  const adjustProductStock = useCallback((productId: string, delta: number) => {
-    setState((prev) => ({
-      ...prev,
-      pendingCount: prev.pendingCount + 1,
-      products: prev.products.map((p) =>
-        p.id === productId ? { ...p, qty: Math.max(0, p.qty + delta) } : p,
-      ),
-    }))
-  }, [])
-
-  const addProduct = useCallback(
-    (input: {
-      name: string
-      price: number
-      qty: number
-      minQty: number
-      category: ProductCategory
-    }) => {
-      const id = `prod-${Date.now()}`
-      setState((prev) => ({
+  const addProduct = useCallback<TradeBookContextValue['addProduct']>(
+    (input) => {
+      const id = newId()
+      update((prev) => ({
         ...prev,
-        pendingCount: prev.pendingCount + 1,
         products: [
           {
             id,
@@ -390,281 +482,318 @@ export function TradeBookProvider({ children }: { children: ReactNode }) {
           ...prev.products,
         ],
       }))
+      enqueue({
+        id,
+        method: 'POST',
+        path: '/products',
+        body: {
+          id,
+          name: input.name,
+          category: input.category,
+          unit: 'units',
+          sellingPrice: input.price,
+          openingQuantity: input.qty,
+          lowStockThreshold: input.minQty,
+        },
+        label: `new product ${input.name}`,
+      })
     },
-    [],
+    [enqueue, update],
   )
 
-  const acceptRestockSuggestion = useCallback((suggestionId: string) => {
-    setState((prev) => {
-      const target = prev.suggestions.find((s) => s.id === suggestionId)
-      if (!target || target.status !== 'pending') return prev
-      return {
+  const acceptRestockSuggestion = useCallback(
+    (suggestionId: string) => {
+      const target = stateRef.current.suggestions.find((s) => s.id === suggestionId)
+      if (!target || target.status !== 'pending') return
+      update((prev) => ({
         ...prev,
-        pendingCount: prev.pendingCount + 1,
-        products: prev.products.map((p) =>
-          p.id === target.productId
-            ? { ...p, qty: p.qty + target.suggestedQty }
-            : p,
-        ),
         suggestions: prev.suggestions.map((s) =>
           s.id === suggestionId ? { ...s, status: 'accepted' } : s,
         ),
-      }
-    })
-  }, [])
+      }))
+      // Accepting means the trader restocked: record it as stock-in.
+      adjustProductStock(target.productId, target.suggestedQty)
+    },
+    [adjustProductStock, update],
+  )
 
   const editRestockSuggestionQty = useCallback(
     (suggestionId: string, qty: number) => {
-      setState((prev) => ({
+      update((prev) => ({
         ...prev,
         suggestions: prev.suggestions.map((s) =>
-          s.id === suggestionId
-            ? { ...s, suggestedQty: Math.max(1, qty) }
-            : s,
+          s.id === suggestionId ? { ...s, suggestedQty: Math.max(1, qty) } : s,
         ),
       }))
     },
-    [],
+    [update],
   )
 
-  const dismissRestockSuggestion = useCallback((suggestionId: string) => {
-    setState((prev) => ({
-      ...prev,
-      suggestions: prev.suggestions.map((s) =>
-        s.id === suggestionId ? { ...s, status: 'dismissed' } : s,
-      ),
-    }))
-  }, [])
-
-  const recordCustomerPayment = useCallback(
-    (customerId: string, amount: number) => {
-      if (amount <= 0) return
-      setState((prev) => {
-        const customer = prev.customers.find((c) => c.id === customerId)
-        if (!customer) return prev
-        const applied = Math.min(customer.balance, amount)
-        const nextBalance = Math.max(0, customer.balance - applied)
-        const newTx: SaleTransaction = {
-          id: `tx-${Date.now()}`,
-          customerName: customer.name,
-          summary: `Repayment · Bal GH₵ ${nextBalance.toFixed(0)}`,
-          amount: applied,
-          isPositiveInflow: true,
-          kind: 'repayment',
-          time: formatCurrentTime(),
-          synced: false,
-          period: 'today',
-        }
+  const dismissRestockSuggestion = useCallback(
+    (suggestionId: string) => {
+      update((prev) => {
+        const target = prev.suggestions.find((s) => s.id === suggestionId)
         return {
           ...prev,
-          pendingCount: prev.pendingCount + 1,
-          todayCashOffset: prev.todayCashOffset + applied,
-          customers: prev.customers.map((c) =>
-            c.id === customerId
-              ? {
-                  ...c,
-                  balance: nextBalance,
-                  note:
-                    nextBalance === 0
-                      ? 'Cleared'
-                      : `Paid GH₵ ${applied.toFixed(0)}`,
-                }
-              : c,
+          dismissed: target
+            ? { ...prev.dismissed, [target.productId]: todayKey() }
+            : prev.dismissed,
+          suggestions: prev.suggestions.map((s) =>
+            s.id === suggestionId ? { ...s, status: 'dismissed' } : s,
           ),
-          transactions: [newTx, ...prev.transactions],
         }
       })
     },
-    [],
+    [update],
   )
 
-  const addCustomer = useCallback(
-    (input: { name: string; phone: string; balance: number }) => {
-      setState((prev) => ({
+  const recordCustomerPayment = useCallback(
+    (customerId: string, amount: number) => {
+      const customer = stateRef.current.customers.find((c) => c.id === customerId)
+      if (!customer || amount <= 0) return
+      const applied = round2(Math.min(customer.balance, amount)) // no overpayment (FR-031)
+      if (applied <= 0) return
+      const nextBalance = round2(customer.balance - applied)
+      const id = newId()
+      const now = new Date()
+      update((prev) => ({
         ...prev,
-        pendingCount: prev.pendingCount + 1,
+        customers: prev.customers.map((c) =>
+          c.id === customerId
+            ? {
+                ...c,
+                balance: nextBalance,
+                note: nextBalance === 0 ? 'Cleared' : `Paid GH₵ ${applied.toFixed(0)}`,
+              }
+            : c,
+        ),
+        transactions: [
+          {
+            id,
+            customerName: customer.name,
+            summary: `Repayment · Bal GH₵ ${nextBalance.toFixed(0)}`,
+            amount: applied,
+            paid: applied,
+            credit: 0,
+            isPositiveInflow: true,
+            kind: 'repayment',
+            date: now.toISOString(),
+            time: formatTime(now),
+            synced: false,
+            period: 'today',
+          },
+          ...prev.transactions,
+        ],
+      }))
+      enqueue({
+        id,
+        method: 'POST',
+        path: '/credit/repayments',
+        body: { id, customerId, amount: applied, paymentDate: now.toISOString() },
+        label: `payment of ${formatCedis(applied)} from ${customer.name}`,
+      })
+    },
+    [enqueue, update],
+  )
+
+  const addCustomer = useCallback<TradeBookContextValue['addCustomer']>(
+    (input) => {
+      const id = newId()
+      const balance = round2(Math.max(0, input.balance))
+      update((prev) => ({
+        ...prev,
         customers: [
           {
-            id: `cust-${Date.now()}`,
+            id,
             name: input.name,
             phone: input.phone,
-            note: input.balance > 0 ? 'New credit' : 'No balance',
-            balance: Math.max(0, input.balance),
+            note: balance > 0 ? 'New credit' : 'No balance',
+            balance,
             smsSent: false,
           },
           ...prev.customers,
         ],
       }))
+      enqueue({
+        id,
+        method: 'POST',
+        path: '/customers',
+        body: { id, name: input.name, phone: input.phone || undefined },
+        label: `new customer ${input.name}`,
+      })
+      if (balance > 0) {
+        const creditId = newId()
+        enqueue({
+          id: creditId,
+          method: 'POST',
+          path: '/credit',
+          body: { id: creditId, customerId: id, amount: balance },
+          label: `opening balance for ${input.name}`,
+        })
+      }
     },
-    [],
+    [enqueue, update],
   )
 
-  const sendSmsReminder = useCallback((customerId: string) => {
-    setState((prev) => ({
-      ...prev,
-      customers: prev.customers.map((c) =>
-        c.id === customerId ? { ...c, smsSent: true } : c,
-      ),
-    }))
-  }, [])
+  const sendSmsReminder = useCallback(
+    (customerId: string) => {
+      const customer = stateRef.current.customers.find((c) => c.id === customerId)
+      if (!customer) return
+      update((prev) => ({
+        ...prev,
+        customers: prev.customers.map((c) => (c.id === customerId ? { ...c, smsSent: true } : c)),
+      }))
+      const key = newId()
+      enqueue({
+        id: key,
+        method: 'POST',
+        path: '/sms/reminders',
+        body: { customerId, idempotencyKey: key },
+        label: `SMS reminder to ${customer.name}`,
+      })
+    },
+    [enqueue, update],
+  )
 
   const remindAllCustomers = useCallback(() => {
-    let count = 0
-    setState((prev) => {
-      count = prev.customers.filter((c) => c.balance > 0 && !c.smsSent).length
-      return {
-        ...prev,
-        customers: prev.customers.map((c) =>
-          c.balance > 0 ? { ...c, smsSent: true } : c,
-        ),
-      }
-    })
-    return count
-  }, [])
+    const targets = stateRef.current.customers.filter((c) => c.balance > 0 && !c.smsSent)
+    targets.forEach((c) => sendSmsReminder(c.id))
+    return targets.length
+  }, [sendSmsReminder])
 
-  const completeSale = useCallback((input: CompleteSaleInput) => {
-    let computedTotal = 0
-    let computedCredit = 0
+  const completeSale = useCallback(
+    (input: CompleteSaleInput) => {
+      const { products, customers } = stateRef.current
+      const lines = input.items
+        .filter((i) => i.qty > 0)
+        .map((i) => ({ item: i, product: products.find((p) => p.id === i.productId) }))
+        .filter((l): l is { item: CartItemInput; product: Product } => !!l.product)
 
-    setState((prev) => {
-      const itemSummaries: string[] = []
-      let total = 0
-
-      const nextProducts = prev.products.map((product) => {
-        const line = input.items.find((i) => i.productId === product.id)
-        if (!line || line.qty <= 0) return product
-        total += product.price * line.qty
-        itemSummaries.push(`${line.qty}x ${product.name.split(' (')[0]}`)
-        return { ...product, qty: Math.max(0, product.qty - line.qty) }
-      })
-
+      const total = round2(lines.reduce((s, l) => s + l.product.price * l.item.qty, 0))
       const paidNow =
         input.paymentMode === 'cash'
           ? total
           : input.paymentMode === 'credit'
             ? 0
-            : Math.min(total, Math.max(0, input.paidNow))
-      const creditAdded = Math.max(0, total - paidNow)
-
-      computedTotal = total
-      computedCredit = creditAdded
-
+            : round2(Math.min(total, Math.max(0, input.paidNow)))
+      const creditAdded = round2(total - paidNow)
       const customer = input.customerId
-        ? prev.customers.find((c) => c.id === input.customerId)
+        ? customers.find((c) => c.id === input.customerId)
         : undefined
 
-      const nextCustomers =
-        creditAdded > 0 && customer
-          ? prev.customers.map((c) =>
-              c.id === customer.id
-                ? {
-                    ...c,
-                    balance: c.balance + creditAdded,
-                    note:
-                      paidNow > 0
-                        ? `Partial paid`
-                        : `Credit +GH₵ ${creditAdded.toFixed(0)}`,
-                  }
-                : c,
-            )
-          : prev.customers
-
+      const id = newId()
+      const now = new Date()
       const kind: TransactionKind =
-        input.paymentMode === 'cash'
-          ? 'paid'
-          : input.paymentMode === 'partial'
-            ? 'partial'
-            : 'credit'
+        creditAdded === 0 ? 'paid' : paidNow === 0 ? 'credit' : 'partial'
 
-      const tx: SaleTransaction = {
-        id: `tx-${Date.now()}`,
-        customerName:
-          input.paymentMode === 'cash' || !customer
-            ? 'Walk-in Sale'
-            : customer.name,
-        summary: `${itemSummaries.join(', ')} · ${
-          input.paymentMode === 'cash'
-            ? 'Cash'
-            : input.paymentMode === 'partial'
-              ? 'Partial'
-              : 'Credit'
-        }`,
-        amount: total,
-        kind,
-        time: formatCurrentTime(),
-        synced: false,
-        period: 'today',
-      }
-
-      return {
+      update((prev) => ({
         ...prev,
-        pendingCount: prev.pendingCount + 1,
-        products: nextProducts,
-        customers: nextCustomers,
-        transactions: [tx, ...prev.transactions],
-        todayCashOffset: prev.todayCashOffset + paidNow,
-        todayCreditOffset: prev.todayCreditOffset + creditAdded,
-      }
-    })
+        products: prev.products.map((p) => {
+          const line = lines.find((l) => l.product.id === p.id)
+          return line ? { ...p, qty: Math.max(0, p.qty - line.item.qty) } : p
+        }),
+        customers:
+          creditAdded > 0 && customer
+            ? prev.customers.map((c) =>
+                c.id === customer.id
+                  ? {
+                      ...c,
+                      balance: round2(c.balance + creditAdded),
+                      note:
+                        paidNow > 0 ? 'Partial paid' : `Credit +GH₵ ${creditAdded.toFixed(0)}`,
+                    }
+                  : c,
+              )
+            : prev.customers,
+        transactions: [
+          {
+            id,
+            customerName: kind === 'paid' || !customer ? 'Walk-in Sale' : customer.name,
+            summary: `${lines
+              .map((l) => `${l.item.qty}x ${l.product.name.split(' (')[0]}`)
+              .join(', ')} · ${kind === 'paid' ? 'Cash' : kind === 'partial' ? 'Partial' : 'Credit'}`,
+            amount: total,
+            paid: paidNow,
+            credit: creditAdded,
+            kind,
+            date: now.toISOString(),
+            time: formatTime(now),
+            synced: false,
+            period: 'today',
+          },
+          ...prev.transactions,
+        ],
+      }))
 
-    return { total: computedTotal, creditAdded: computedCredit }
-  }, [])
+      enqueue({
+        id,
+        method: 'POST',
+        path: '/sales',
+        body: {
+          id,
+          customerId: creditAdded > 0 ? customer?.id : undefined,
+          items: lines.map((l) => ({ productId: l.product.id, quantity: l.item.qty })),
+          amountPaid: paidNow,
+          saleDate: now.toISOString(),
+        },
+        label: `sale of ${formatCedis(total)}`,
+      })
+
+      return { total, creditAdded }
+    },
+    [enqueue, update],
+  )
 
   const value = useMemo<TradeBookContextValue>(() => {
-    const totalProductCount =
-      state.products.length + state.baselineProductCountOffset
-    const lowStockProducts = state.products.filter((p) => p.qty < p.minQty)
-    const activeSuggestions = state.suggestions.filter(
-      (s) => s.status === 'pending',
-    )
+    const pendingIds = new Set(queue.map((op) => op.id))
+    const transactions = state.transactions.map((t) => ({
+      ...t,
+      synced: !pendingIds.has(t.id),
+      period: periodOf(t.date),
+    }))
+
+    const periodStats = (range: DateRange): PeriodStats => {
+      const since = startOf(range).getTime()
+      const inRange = transactions.filter((t) => new Date(t.date).getTime() >= since)
+      const sales = inRange.filter((t) => t.kind !== 'repayment')
+      return {
+        salesCount: sales.length,
+        cashReceived: round2(inRange.reduce((s, t) => s + t.paid, 0)),
+        creditGiven: round2(sales.reduce((s, t) => s + t.credit, 0)),
+        totalSales: round2(sales.reduce((s, t) => s + t.amount, 0)),
+        sales,
+      }
+    }
+    const today = periodStats('Today')
     const owingCustomers = state.customers.filter((c) => c.balance > 0)
-    const owingCustomersCount =
-      owingCustomers.length + state.baselineCustomerCountOffset
-    const totalCreditOwed =
-      owingCustomers.reduce((sum, c) => sum + c.balance, 0) +
-      state.baselineCreditBalanceOffset
-    const highestBalanceCustomer = [...owingCustomers].sort(
-      (a, b) => b.balance - a.balance,
-    )[0]
-
-    const saleTx = state.transactions.filter(
-      (t) => t.period === 'today' && t.kind !== 'repayment',
-    )
-    const todaySalesCount = saleTx.length + state.todaySalesCountOffset
-
-    const walkInPaidSum = saleTx
-      .filter((t) => t.kind === 'paid')
-      .reduce((s, t) => s + t.amount, 0)
-    const todayCashReceived =
-      walkInPaidSum +
-      state.todayCashOffset -
-      215 + // tx-3 is already in walkInPaidSum; keep initial 1,835.00 exact
-      215
-    // Simpler: compute from baseline offsets directly:
-    // Initial tx-1 (credit 320), tx-3 (paid 215), tx-4 (partial 185)
-    // With todayCashOffset=1620, walkInPaidSum=215 -> 1835.
-    const todayCreditGiven =
-      saleTx
-        .filter((t) => t.kind === 'credit')
-        .reduce((s, t) => s + t.amount, 0) + state.todayCreditOffset
-
-    const todayTotalSales = todayCashReceived + todayCreditGiven
 
     return {
-      ...state,
+      isAuthenticated: !!token,
+      register,
+      signIn,
+      signOut,
+      profile: state.profile,
+      products: state.products,
+      customers: state.customers,
+      transactions,
+      suggestions: state.suggestions,
+      pendingCount: queue.length,
+      failedCount,
       isSyncing,
-      totalProductCount,
-      lowStockProducts,
-      activeSuggestions,
-      totalCreditOwed,
-      owingCustomersCount,
-      highestBalanceCustomer,
-      todaySalesCount,
-      todayCashReceived,
-      todayCreditGiven,
-      todayTotalSales,
+      lastSyncedAt: state.lastSyncedAt,
+      totalProductCount: state.products.length,
+      lowStockProducts: state.products.filter((p) => p.qty <= p.minQty),
+      activeSuggestions: state.suggestions.filter((s) => s.status === 'pending'),
+      totalCreditOwed: round2(owingCustomers.reduce((s, c) => s + c.balance, 0)),
+      owingCustomersCount: owingCustomers.length,
+      highestBalanceCustomer: [...owingCustomers].sort((a, b) => b.balance - a.balance)[0],
+      todaySalesCount: today.salesCount,
+      todayCashReceived: today.cashReceived,
+      todayCreditGiven: today.creditGiven,
+      todayTotalSales: today.totalSales,
+      periodStats,
       updateShopProfile,
-      syncNow,
+      syncNow: () => sync(),
       adjustProductStock,
       addProduct,
       acceptRestockSuggestion,
@@ -678,9 +807,15 @@ export function TradeBookProvider({ children }: { children: ReactNode }) {
     }
   }, [
     state,
+    queue,
+    token,
+    failedCount,
     isSyncing,
+    register,
+    signIn,
+    signOut,
+    sync,
     updateShopProfile,
-    syncNow,
     adjustProductStock,
     addProduct,
     acceptRestockSuggestion,
@@ -693,11 +828,7 @@ export function TradeBookProvider({ children }: { children: ReactNode }) {
     completeSale,
   ])
 
-  return (
-    <TradeBookContext.Provider value={value}>
-      {children}
-    </TradeBookContext.Provider>
-  )
+  return <TradeBookContext.Provider value={value}>{children}</TradeBookContext.Provider>
 }
 
 export function useTradeBook() {

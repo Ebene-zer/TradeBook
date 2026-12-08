@@ -17,25 +17,20 @@ import { cn } from '@/lib/utils'
 const RANGES: DateRange[] = ['Today', 'This Week', 'This Month']
 
 export function SalesReportsPage() {
-  const {
-    transactions,
-    todaySalesCount,
-    todayCashReceived,
-    todayCreditGiven,
-  } = useTradeBook()
+  const { periodStats } = useTradeBook()
 
   const [range, setRange] = useState<DateRange>('Today')
 
-  const multiplier = range === 'Today' ? 1 : range === 'This Week' ? 6 : 24
-  const cashTotal = todayCashReceived * multiplier
-  const creditTotal = todayCreditGiven * multiplier
+  const stats = periodStats(range)
+  const cashTotal = stats.cashReceived
+  const creditTotal = stats.creditGiven
   const combinedTotal = cashTotal + creditTotal
   const cashPct =
     combinedTotal > 0 ? Math.round((cashTotal / combinedTotal) * 100) : 0
   const creditPct = 100 - cashPct
 
-  const salesHistory = transactions.filter((t) => t.kind !== 'repayment')
-  const historyCount = todaySalesCount * multiplier
+  const salesHistory = stats.sales
+  const historyCount = stats.salesCount
 
   return (
     <MobileShell>
@@ -117,8 +112,7 @@ export function SalesReportsPage() {
               const isPaid = tx.kind === 'paid'
               const syncText = tx.synced ? 'Synced' : 'Pending sync'
               const itemSummary = tx.summary.replace(/ · (Credit|Cash|Partial)$/, '')
-              const displaySummary =
-                tx.id === 'tx-1' ? `2x Jasmine Rice · ${syncText}` : `${itemSummary} · ${syncText}`
+              const displaySummary = `${itemSummary} · ${syncText}`
 
               return (
                 <Fragment key={tx.id}>

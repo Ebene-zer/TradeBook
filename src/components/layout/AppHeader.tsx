@@ -1,18 +1,21 @@
 import { Link } from 'react-router'
-import { toast } from 'sonner'
 import { icons } from '@/assets/icons'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { useTradeBook } from '@/context/TradeBookContext'
 import { cn } from '@/lib/utils'
 
+function greeting() {
+  const h = new Date().getHours()
+  return h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening'
+}
+
 export function AppHeader() {
   const { profile, pendingCount, isSyncing, syncNow } = useTradeBook()
 
   const handleSync = () => {
     if (isSyncing) return
-    syncNow()
-    toast.success('Offline records synced to cloud')
+    void syncNow() // shows its own success / offline / error message
   }
 
   return (
@@ -34,7 +37,8 @@ export function AppHeader() {
             {profile.shopName}
           </h1>
           <p className="text-[14px] leading-[20px] tracking-[0.1px] text-[#3f4943]">
-            Good morning, {profile.ownerName}
+            {greeting()}
+            {profile.ownerName ? `, ${profile.ownerName}` : ''}
           </p>
         </div>
       </Link>

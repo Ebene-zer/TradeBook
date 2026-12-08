@@ -25,6 +25,7 @@ import {
 } from '@/components/ui/select'
 import { Separator } from '@/components/ui/separator'
 import { formatCedis, useTradeBook } from '@/context/TradeBookContext'
+import { useOnline } from '@/lib/useOnline'
 import { cn } from '@/lib/utils'
 
 type PaymentMode = 'cash' | 'partial' | 'credit'
@@ -34,15 +35,13 @@ export function RecordSalePage() {
   const { products, customers, completeSale } = useTradeBook()
 
   const [search, setSearch] = useState('')
-  const [cart, setCart] = useState<Array<{ productId: string; qty: number }>>([
-    { productId: 'prod-rice', qty: 2 },
-    { productId: 'prod-milo', qty: 1 },
-  ])
-  const [paymentMode, setPaymentMode] = useState<PaymentMode>('partial')
+  const online = useOnline()
+  const [cart, setCart] = useState<Array<{ productId: string; qty: number }>>([])
+  const [paymentMode, setPaymentMode] = useState<PaymentMode>('cash')
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>(
-    customers[0]?.id ?? 'cust-abena',
+    customers[0]?.id ?? '',
   )
-  const [paidNowInput, setPaidNowInput] = useState<string>('165.00')
+  const [paidNowInput, setPaidNowInput] = useState<string>('')
   const [showAddPicker, setShowAddPicker] = useState(false)
 
   const cartLines = useMemo(
@@ -110,13 +109,28 @@ export function RecordSalePage() {
       toast.error('Add at least one item to record a sale')
       return
     }
+    const shortLine = cartLines.find((l) => l.qty > l.product.qty)
+    if (shortLine) {
+      toast.error(
+        `Only ${shortLine.product.qty} ${shortLine.product.unitLabel} of ${shortLine.product.name} in stock`,
+      )
+      return
+    }
+    if (addedToCredit > 0 && !customers.some((c) => c.id === selectedCustomerId)) {
+      toast.error('Choose a customer for credit or part-paid sales')
+      return
+    }
     completeSale({
       items: cartLines.map((l) => ({ productId: l.productId, qty: l.qty })),
       paymentMode,
       customerId: paymentMode === 'cash' ? undefined : selectedCustomerId,
       paidNow: parsedPaidNow,
     })
-    toast.success(`Sale saved offline (${formatCedis(saleTotal)})`)
+    toast.success(
+      online
+        ? `Sale recorded (${formatCedis(saleTotal)})`
+        : `Sale saved offline (${formatCedis(saleTotal)}). It will sync when you're back online.`,
+    )
     navigate('/')
   }
 
@@ -127,14 +141,19 @@ export function RecordSalePage() {
         title="Record Sale"
         subtitle="Step 1 of 2 · Items & Payment"
         rightSlot={
-          <Badge className="gap-1 rounded-full border-0 bg-[#ffede3] px-3 py-1 text-[12px] leading-[16px] font-semibold tracking-[0.2px] text-[#904d00]">
+          <Badge
+            className={cn(
+              'gap-1 rounded-full border-0 px-3 py-1 text-[12px] leading-[16px] font-semibold tracking-[0.2px]',
+              online ? 'bg-[#bdffde] text-[#00543b]' : 'bg-[#ffede3] text-[#904d00]',
+            )}
+          >
             <img
-              src={icons.cloudOff}
+              src={online ? icons.cloudDone : icons.cloudOff}
               alt=""
               className="size-4"
               aria-hidden="true"
             />
-            <span>Offline</span>
+            <span>{online ? 'Online' : 'Offline'}</span>
           </Badge>
         }
       />
@@ -291,7 +310,7 @@ export function RecordSalePage() {
                     hideChevron
                     className="h-auto w-full rounded-[16px] border-[#bec9c1] bg-white p-[13px] font-display text-[16px] leading-[22px] font-bold text-[#181d1a] shadow-none"
                   >
-                    <SelectValue />
+                    <SelectValue placeholder="Choose a customer" />
                     <img
                       src={icons.chevronDown}
                       alt=""
@@ -378,7 +397,7 @@ export function RecordSalePage() {
             className="size-5"
             aria-hidden="true"
           />
-          <span>Complete Sale (Save Offline)</span>
+          <span>Complete Sale</span>
         </Button>
       </footer>
 
